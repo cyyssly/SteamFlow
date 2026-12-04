@@ -7,6 +7,7 @@ import 'package:steam_flow/providers/settings_provider.dart';
 import 'package:steam_flow/providers/slide_provider.dart';
 import 'package:steam_flow/services/windows_context_menu_service.dart';
 import 'package:steam_flow/l10n/app_localizations.dart';
+import 'package:steam_flow/services/audio_loudnorm_service.dart';
 
 class SettingsScreen extends StatelessWidget {
   const SettingsScreen({super.key});
@@ -36,6 +37,75 @@ class SettingsScreen extends StatelessWidget {
       body: LayoutBuilder(
         builder: (context, constraints) =>
             _buildResponsiveBody(context, constraints, _sectionGroups(context)),
+      ),
+    );
+  }
+
+  /// 统一音量开关回调：
+  /// 开启时先检测 FFI，缺失则弹出修复提示与等待进度条，
+  /// 修复成功后开关变开，失败则弹出提示文本且开关保持关闭。
+  Future<void> _onLoudnormChanged(
+    BuildContext context,
+    SettingsProvider settings,
+    bool value,
+  ) async {
+    if (!value) {
+      settings.setUseLoudnorm(false);
+      return;
+    }
+    if (AudioLoudnormService.instance.isAvailable) {
+      settings.setUseLoudnorm(true);
+      return;
+    }
+
+    final loc = AppLocalizations.of(context);
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(loc.loudnormRepairTitle),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(height: 16),
+            const CircularProgressIndicator(),
+            Padding(
+              padding: const EdgeInsets.only(top: 16),
+              child: Text(loc.loudnormRepairWaiting),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    await Future.delayed(const Duration(milliseconds: 200));
+    if (!context.mounted) return;
+    final repaired = AudioLoudnormService.instance.repair();
+    final navigator = Navigator.of(context);
+    if (navigator.canPop()) navigator.pop();
+
+    if (repaired) {
+      settings.setUseLoudnorm(true);
+      return;
+    }
+
+    // 修复失败：保持开关关闭并弹出提示文本
+    if (!context.mounted) return;
+    settings.setUseLoudnorm(false);
+    showDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      builder: (_) => AlertDialog(
+        title: Text(loc.loudnormRepairFailed),
+        content: Text(loc.loudnormRepairWaiting),
+        actions: [
+          TextButton(
+            onPressed: () {
+              if (context.mounted) Navigator.of(context).pop();
+            },
+            child: const Text('OK'),
+          ),
+        ],
       ),
     );
   }
@@ -391,10 +461,24 @@ class SettingsScreen extends StatelessWidget {
                 ),
                 _buildSwitchSetting(
                   context,
+                  AppLocalizations.of(context).loudnormLabel,
+                  AppLocalizations.of(context).loudnormDesc,
+                  settings.useLoudnorm,
+                  (value) => _onLoudnormChanged(context, settings, value),
+                ),
+                _buildSwitchSetting(
+                  context,
                   AppLocalizations.of(context).autoPlay,
                   AppLocalizations.of(context).autoPlayDesc,
                   settings.autoPlay,
                   (value) => settings.setAutoPlay(value),
+                ),
+                _buildSwitchSetting(
+                  context,
+                  AppLocalizations.of(context).recordPlaybackHistory,
+                  AppLocalizations.of(context).recordPlaybackHistoryDesc,
+                  settings.recordPlaybackHistory,
+                  (value) => settings.setRecordPlaybackHistory(value),
                 ),
                 // 手机端本就独占全屏，该选项不展示
                 if (!_isMobile)

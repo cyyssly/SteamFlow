@@ -3,12 +3,13 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:steam_flow/l10n/app_localizations.dart';
+import 'package:steam_flow/services/playback_history_service.dart';
 
 /// 播放器右键菜单（自定义 Overlay 实现）。
 ///
-/// 原生式级联菜单：一级菜单打开后保持显示，「播放速度」「声道」「字幕」
-/// 通过鼠标悬停或点击在其右侧展开二级菜单；点击具体档位（或一级操作项、
-/// 菜单外任意位置）才整体关闭。相比两次顺序 [showMenu]（先关闭一级再弹出二级、
+/// 原生式级联菜单：一级菜单打开后保持显示，「缩放旋转」「播放速度」「声道」「字幕」
+/// 通过鼠标悬停或点击在其右侧展开二级菜单；点击具体档位或一级操作项、
+/// 菜单外任意位置才整体关闭。相比两次顺序 [showMenu]（先关闭一级再弹出二级、
 /// 各带一次路由动画），本组件只插入一个 OverlayEntry、90ms 淡入，
 /// 弹出速度更快，交互也更接近系统。
 class VideoContextMenu extends StatefulWidget {
@@ -27,6 +28,9 @@ class VideoContextMenu extends StatefulWidget {
     this.currentTrack,
     this.onAudioTrackSelected,
     this.onSubtitleTrackSelected,
+    this.history = const [],
+    this.historyEnabled = false,
+    this.onHistoryItemSelected,
   });
 
   /// 右键位置（Overlay 全局坐标），一级菜单左上角对齐到该点。
@@ -67,6 +71,15 @@ class VideoContextMenu extends StatefulWidget {
   /// 用户切换字幕；为 null 时「字幕」入口不显示。
   final ValueChanged<SubtitleTrack>? onSubtitleTrackSelected;
 
+  /// 播放历史（最近播放的记录列表）。
+  final List<PlaybackHistoryItem> history;
+
+  /// 是否开启记录播放历史；关闭时「播放历史」入口不显示。
+  final bool historyEnabled;
+
+  /// 用户选择一条播放记录。
+  final ValueChanged<String>? onHistoryItemSelected;
+
   @override
   State<VideoContextMenu> createState() => _VideoContextMenuState();
 }
@@ -83,11 +96,6 @@ class _VideoContextMenuState extends State<VideoContextMenu>
   /// 默认的 kMinInteractiveDimension（48）在移动端显得行间距偏大，收窄到 40。
   static const double _rowHeight = 40.0;
 
-  /// 级联入口行在 Column 里的相对顺序。
-  /// 桌面端：放大 / 缩小 / 旋转 / 上下翻转 + 播放速度 + 声道 + 字幕，共 4 行在前；
-  /// 移动端没有放大 / 缩小 / 旋转，只有上下翻转在前，共 1 行。
-  /// 此常量只用于计算二级菜单锚点位置。
-  int get _rowsBeforeCascade => (Platform.isAndroid || Platform.isIOS) ? 1 : 4;
 
   late final AnimationController _fadeController;
 
@@ -96,14 +104,18 @@ class _VideoContextMenuState extends State<VideoContextMenu>
   Size? _speedSubSize;
   Size? _audioSubSize;
   Size? _subtitleSubSize;
+  Size? _zoomRotateSubSize;
+  Size? _historySubSize;
 
-  /// 当前正在展开的级联子菜单（'speed' / 'audio' / 'subtitle' / null）。
+  /// 当前正在展开的级联子菜单（'speed' / 'audio' / 'subtitle' / 'zoomRotate' / 'history' / null）。
   String? _activeCascade;
 
   final GlobalKey _rootKey = GlobalKey();
   final GlobalKey _speedSubKey = GlobalKey();
   final GlobalKey _audioSubKey = GlobalKey();
   final GlobalKey _subtitleSubKey = GlobalKey();
+  final GlobalKey _zoomRotateSubKey = GlobalKey();
+  final GlobalKey _historySubKey = GlobalKey();
 
   @override
   void initState() {
@@ -157,12 +169,32 @@ class _VideoContextMenuState extends State<VideoContextMenu>
         }
       }
     }
+    if (_activeCascade == 'zoomRotate') {
+      final box =
+          _zoomRotateSubKey.currentContext?.findRenderObject() as RenderBox?;
+      if (box != null && box.hasSize) {
+        if (_zoomRotateSubSize != box.size) {
+          _zoomRotateSubSize = box.size;
+          changed = true;
+        }
+      }
+    }
     if (_activeCascade == 'subtitle') {
       final box =
           _subtitleSubKey.currentContext?.findRenderObject() as RenderBox?;
       if (box != null && box.hasSize) {
         if (_subtitleSubSize != box.size) {
           _subtitleSubSize = box.size;
+          changed = true;
+        }
+      }
+    }
+    if (_activeCascade == 'history') {
+      final box =
+          _historySubKey.currentContext?.findRenderObject() as RenderBox?;
+      if (box != null && box.hasSize) {
+        if (_historySubSize != box.size) {
+          _historySubSize = box.size;
           changed = true;
         }
       }
@@ -233,6 +265,14 @@ class _VideoContextMenuState extends State<VideoContextMenu>
                 child: _buildRootMenu(),
               ),
             ),
+            if (_activeCascade == 'zoomRotate')
+              _buildTrackSubmenu(
+                rootPos: rootPos,
+                rowIndex: _rowIndexOfZoomRotate,
+                subSize: _zoomRotateSubSize,
+                subKey: _zoomRotateSubKey,
+                items: _zoomRotateItems(),
+              ),
             if (_activeCascade == 'speed')
               _buildTrackSubmenu(
                 rootPos: rootPos,
@@ -297,6 +337,14 @@ class _VideoContextMenuState extends State<VideoContextMenu>
                     )
                     .toList(),
               ),
+            if (_activeCascade == 'history')
+              _buildHistorySubmenu(
+                rootPos: rootPos,
+                rowIndex: _rowIndexOfHistory,
+                subSize: _historySubSize,
+                subKey: _historySubKey,
+                items: widget.history,
+              ),
           ],
         ),
       ),
@@ -304,7 +352,19 @@ class _VideoContextMenuState extends State<VideoContextMenu>
   }
 
   /// 动态计算每个级联入口行的相对位置（前面有哪些行才决定它是第几行）。
-  int get _rowIndexOfSpeed => _rowsBeforeCascade;
+  int get _rowIndexOfZoomRotate => 0;
+  int get _rowIndexOfSpeed => _historyVisible ? 2 : 1;
+
+  /// 是否显示「播放历史」入口：开关开启即显示（无记录时二级菜单展示「无记录」）。
+  bool get _historyVisible => widget.historyEnabled;
+
+  int get _rowIndexOfHistory => 1;
+
+  int get _rowIndexOfAudio => _audioVisible ? _rowIndexOfSpeed + 1 : -1;
+  int get _rowIndexOfSubtitle =>
+      _subtitleVisible
+          ? (_audioVisible ? _rowIndexOfSpeed + 2 : _rowIndexOfSpeed + 1)
+          : -1;
 
   /// 播放器内置的 `auto` / `no` 特殊轨道 id。
   static bool _isSpecialTrackId(String id) => id == 'auto' || id == 'no';
@@ -346,15 +406,60 @@ class _VideoContextMenuState extends State<VideoContextMenu>
     return _realAudioTracks.length > 1;
   }
 
+  /// "缩放旋转"二级菜单项：放大 / 缩小 / 旋转只在桌面端提供，上下翻转全平台。
+  List<_TrackMenuItem> _zoomRotateItems() {
+    final isMobile = Platform.isAndroid || Platform.isIOS;
+    final items = <_TrackMenuItem>[];
+    if (!isMobile) {
+      items.addAll([
+        _TrackMenuItem(
+          id: 'zoomIn',
+          label: widget.l10n.zoomIn,
+          isSelected: false,
+          onTap: () {
+            _closeCascade();
+            widget.onAction('zoomIn');
+          },
+        ),
+        _TrackMenuItem(
+          id: 'zoomOut',
+          label: widget.l10n.zoomOut,
+          isSelected: false,
+          onTap: () {
+            _closeCascade();
+            widget.onAction('zoomOut');
+          },
+        ),
+        _TrackMenuItem(
+          id: 'rotate',
+          label: widget.l10n.rotate,
+          isSelected: false,
+          onTap: () {
+            _closeCascade();
+            widget.onAction('rotate');
+          },
+        ),
+      ]);
+    }
+    items.add(
+      _TrackMenuItem(
+        id: 'flip',
+        label: widget.l10n.flipVertical,
+        isSelected: false,
+        onTap: () {
+          _closeCascade();
+          widget.onAction('flip');
+        },
+      ),
+    );
+    return items;
+  }
+
   /// 字幕入口是否实际渲染：需有回调、且有真实字幕
   bool get _subtitleVisible {
     if (widget.onSubtitleTrackSelected == null) return false;
     return _realSubtitleTracks.any((t) => t.id != 'no');
   }
-
-  int get _rowIndexOfAudio => _audioVisible ? _rowIndexOfSpeed + 1 : -1;
-  int get _rowIndexOfSubtitle =>
-      _subtitleVisible ? _rowIndexOfSpeed + 1 + (_audioVisible ? 1 : 0) : -1;
 
   String _audioTrackLabel(AudioTrack t) {
     final name = t.title ?? t.language ?? t.codec ?? t.id;
@@ -370,28 +475,19 @@ class _VideoContextMenuState extends State<VideoContextMenu>
 
   Widget _buildRootMenu() {
     final theme = PopupMenuTheme.of(context);
-    final isMobile = Platform.isAndroid || Platform.isIOS;
     final children = <Widget>[
-      // 放大 / 缩小 / 旋转只在桌面端提供：
-      // 移动端缩放靠双指手势，旋转由横竖屏切换按钮负责
-      if (!isMobile) ...[
-        _menuItemRow(
-          label: widget.l10n.zoomIn,
-          onTap: () => widget.onAction('zoomIn'),
-        ),
-        _menuItemRow(
-          label: widget.l10n.zoomOut,
-          onTap: () => widget.onAction('zoomOut'),
-        ),
-        _menuItemRow(
-          label: widget.l10n.rotate,
-          onTap: () => widget.onAction('rotate'),
-        ),
-      ],
-      _menuItemRow(
-        label: widget.l10n.flipVertical,
-        onTap: () => widget.onAction('flip'),
+      // "缩放旋转"入口：放大 / 缩小 / 旋转 / 上下翻转展开在二级菜单中
+      _buildCascadeEntry(
+        label: widget.l10n.zoomRotate,
+        isOpen: _activeCascade == 'zoomRotate',
+        onHover: () => _openCascade('zoomRotate'),
       ),
+      if (_historyVisible)
+        _buildCascadeEntry(
+          label: widget.l10n.playbackHistory,
+          isOpen: _activeCascade == 'history',
+          onHover: () => _openCascade('history'),
+        ),
       _buildCascadeEntry(
         label: widget.l10n.playbackSpeed,
         isOpen: _activeCascade == 'speed',
@@ -418,20 +514,23 @@ class _VideoContextMenuState extends State<VideoContextMenu>
         ),
       );
     }
-    // 字幕字号快捷调整：点击立即生效，不弹二级菜单
-    children
-      ..add(
-        _menuItemRow(
-          label: widget.l10n.subtitleLarger,
-          onTap: () => widget.onAction('subtitleLarger'),
-        ),
-      )
-      ..add(
-        _menuItemRow(
-          label: widget.l10n.subtitleSmaller,
-          onTap: () => widget.onAction('subtitleSmaller'),
-        ),
-      );
+    // 字幕字号快捷调整：点击立即生效，不弹二级菜单。
+    // 无真实内嵌字幕时隐藏：字号调整不会有任何效果
+    if (_realSubtitleTracks.any((t) => t.id != 'no')) {
+      children
+        ..add(
+          _menuItemRow(
+            label: widget.l10n.subtitleLarger,
+            onTap: () => widget.onAction('subtitleLarger'),
+          ),
+        )
+        ..add(
+          _menuItemRow(
+            label: widget.l10n.subtitleSmaller,
+            onTap: () => widget.onAction('subtitleSmaller'),
+          ),
+        );
+    }
 
     return Material(
       key: _rootKey,
@@ -488,6 +587,109 @@ class _VideoContextMenuState extends State<VideoContextMenu>
                   color: isOpen ? Theme.of(context).colorScheme.primary : null,
                 ),
               ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 播放历史二级菜单：固定高度、可内部垂直滑动，
+  /// 保证横屏下 ~390dp 高度内能完整呈现 10 条记录。
+  Widget _buildHistorySubmenu({
+    required Offset rootPos,
+    required int rowIndex,
+    required Size? subSize,
+    required GlobalKey subKey,
+    required List<PlaybackHistoryItem> items,
+  }) {
+    final theme = PopupMenuTheme.of(context);
+    final rootWidth = _rootSize?.width ?? 0.0;
+    final entryRowTop = rowIndex * _rowHeight;
+    final entryTop = rootPos.dy + entryRowTop;
+    final insets = MediaQuery.viewPaddingOf(context);
+    final available =
+        widget.overlaySize.height - entryTop - _screenPadding - insets.bottom;
+    final height = available > _rowHeight
+        ? (items.length * _rowHeight).clamp(_rowHeight, available).toDouble()
+        : _rowHeight;
+
+    var topLeft = rootPos + Offset(rootWidth, entryRowTop);
+    final subWidth = rootWidth.clamp(140.0, 260.0);
+    if (subSize != null) {
+      final fitsRight =
+          topLeft.dx + subSize.width <=
+          widget.overlaySize.width - _screenPadding - insets.right;
+      final fitsLeft =
+          rootPos.dx - subSize.width >= _screenPadding + insets.left;
+      if (!fitsRight && fitsLeft) {
+        topLeft = Offset(rootPos.dx - subSize.width, topLeft.dy);
+      }
+      topLeft = _clampToScreen(topLeft, subSize);
+    }
+
+    return Positioned(
+      left: topLeft.dx,
+      top: topLeft.dy,
+      child: MouseRegion(
+        onEnter: (_) {
+          // 进入二级菜单时保持当前级联打开
+        },
+        onExit: (_) {
+          // 离开二级菜单（同时不在入口行）时关闭
+          if (mounted) setState(() => _activeCascade = null);
+        },
+        child: Material(
+          key: subKey,
+          color: theme.color,
+          elevation: theme.elevation ?? 8.0,
+          shape: theme.shape,
+          clipBehavior: Clip.antiAlias,
+          child: DefaultTextStyle(
+            style: theme.textStyle ?? Theme.of(context).textTheme.bodyMedium!,
+            child: SizedBox(
+              width: subWidth,
+              height: height,
+              child: ListView.builder(
+                itemCount: items.isEmpty ? 1 : items.length,
+                itemBuilder: (context, index) {
+                  if (items.isEmpty) {
+                    return SizedBox(
+                      height: _rowHeight,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: Text(
+                            widget.l10n.noHistory,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ),
+                    );
+                  }
+                  final item = items[index];
+                  return InkWell(
+                    onTap: () {
+                      widget.onHistoryItemSelected?.call(item.key);
+                      widget.onClose();
+                    },
+                    child: SizedBox(
+                      height: _rowHeight,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: Text(
+                            item.name,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
             ),
           ),
         ),

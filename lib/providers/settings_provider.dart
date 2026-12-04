@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:steam_flow/l10n/app_localizations.dart';
 import 'package:steam_flow/models/lan_models.dart';
 import 'package:steam_flow/models/video_library.dart';
+import 'package:steam_flow/services/playback_history_service.dart';
 
 /// 播放顺序
 ///
@@ -104,6 +105,8 @@ class SettingsProvider extends ChangeNotifier {
   ResumePlayback _resumePlayback = ResumePlayback.resume;
   bool _loopPlay = false;
   bool _autoPlay = true;
+  bool _useLoudnorm = false;
+  bool _recordPlaybackHistory = true;
 
   // 视频显示设置
   VideoFitMode _videoFitMode = VideoFitMode.contain;
@@ -215,6 +218,8 @@ class SettingsProvider extends ChangeNotifier {
   ResumePlayback get resumePlayback => _resumePlayback;
   bool get loopPlay => _loopPlay;
   bool get autoPlay => _autoPlay;
+  bool get useLoudnorm => _useLoudnorm;
+  bool get recordPlaybackHistory => _recordPlaybackHistory;
   VideoFitMode get videoFitMode => _videoFitMode;
   VideoOrientation get videoOrientation => _videoOrientation;
   String get subtitleFontFamily => _subtitleFontFamily;
@@ -329,10 +334,23 @@ class SettingsProvider extends ChangeNotifier {
     _saveSettings();
   }
 
+  void setUseLoudnorm(bool value) {
+    _useLoudnorm = value;
+    notifyListeners();
+    _saveSettings();
+  }
+
   void setAutoPlay(bool value) {
     _autoPlay = value;
     notifyListeners();
     _saveSettings();
+  }
+
+  void setRecordPlaybackHistory(bool value) {
+    _recordPlaybackHistory = value;
+    notifyListeners();
+    _saveSettings();
+    if (!value) PlaybackHistoryService.instance.clear();
   }
 
   void setVideoFitMode(VideoFitMode value) {
@@ -863,7 +881,9 @@ class SettingsProvider extends ChangeNotifier {
     );
     _resumePlayback = ResumePlayback.values[resumeIndex];
     _loopPlay = prefs.getBool('loopPlay') ?? false;
+    _useLoudnorm = prefs.getBool('useLoudnorm') ?? false;
     _autoPlay = prefs.getBool('autoPlay') ?? true;
+    _recordPlaybackHistory = prefs.getBool('recordPlaybackHistory') ?? true;
     _videoFitMode = VideoFitMode.values[prefs.getInt('videoFitMode') ?? 0];
     final savedSubtitleFont = prefs.getString('subtitleFontFamily');
     _subtitleFontFamily =
@@ -1056,7 +1076,9 @@ class SettingsProvider extends ChangeNotifier {
     await prefs.setInt('playOrder', _playOrder.index);
     await prefs.setInt('resumePlayback', _resumePlayback.index);
     await prefs.setBool('loopPlay', _loopPlay);
+    await prefs.setBool('useLoudnorm', _useLoudnorm);
     await prefs.setBool('autoPlay', _autoPlay);
+    await prefs.setBool('recordPlaybackHistory', _recordPlaybackHistory);
     await prefs.setInt('videoFitMode', _videoFitMode.index);
     await prefs.setString('subtitleFontFamily', _subtitleFontFamily);
     await prefs.setInt('subtitleFontSize', _subtitleFontSize);

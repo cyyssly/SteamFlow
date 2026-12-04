@@ -162,16 +162,35 @@ class AppLocalizations {
   String get loopPlay => _t('循环播放', 'Loop', '循環播放');
   String get loopPlayDesc =>
       _t('关闭：播完停止；开启：首尾循环', 'Off: stop at end; On: loop', '關閉：播完停止；開啟：首尾循環');
+  String get loudnormLabel => _t('统一音量', 'Normalize Volume', '統一音量');
+  String get loudnormDesc => _t(
+    '开启后播放时自动统一所有视频的声音大小',
+    'Normalize all video volume during playback',
+    '開啟後播放時自動統一所有視頻的聲音大小',
+  );
+  String get loudnormRepairTitle => _t('修复统一音量', 'Repair Normalize Volume', '修復統一音量');
+  String get loudnormRepairWaiting => _t('检测并修复 libmpv FFI…', 'Detecting and repairing libmpv FFI…', '檢測並修復 libmpv FFI…');
+  String get loudnormRepairFailed => _t('修复失败：libmpv FFI 缺失或不可用', 'Repair failed: libmpv FFI missing or unavailable', '修復失敗：libmpv FFI 缺失或不可用');
   String get volume => _t('音量', 'Volume', '音量');
   String get playbackSpeed => _t('播放速度', 'Playback Speed', '播放速度');
   String get showMenu => _t('菜单', 'Menu', '選單');
   String get audioTrack => _t('声道', 'Audio', '聲道');
   String get subtitleTrack => _t('字幕', 'Subtitle', '字幕');
   String get subtitleOff => _t('关闭', 'Off', '關閉');
+  String get noSubtitle => _t('无字幕', 'No Subtitle', '無字幕');
   String get singleLoop => _t('单一循环', 'Single Loop', '單一循環');
   String get autoPlay => _t('自动播放', 'Auto Play', '自動播放');
   String get autoPlayDesc =>
       _t('进入应用后立即开始播放', 'Start playback on launch', '進入應用後立即開始播放');
+  String get recordPlaybackHistory =>
+      _t('记录播放历史', 'Record Playback History', '記錄播放歷史');
+  String get recordPlaybackHistoryDesc => _t(
+      '播放页菜单记录最近 10 条播放记录',
+      'Keep the last 10 played videos in the player menu',
+      '播放頁菜單記錄最近 10 條播放記錄',
+    );
+  String get playbackHistory => _t('播放历史', 'Play History', '播放歷史');
+  String get noHistory => _t('无记录', 'No History', '無記錄');
   String get minute => _t('分钟', 'min', '分鐘');
   String get toggleFullscreen => _t('全屏切换', 'Toggle Fullscreen', '全屏切換');
   String get videoDisplay => _t('视频显示', 'Display', '視頻顯示');
@@ -338,6 +357,7 @@ class AppLocalizations {
   String get zoomIn => _t('放大', 'Zoom In', '放大');
   String get zoomOut => _t('缩小', 'Zoom Out', '縮小');
   String get flipVertical => _t('上下翻转', 'Flip Vertical', '上下翻轉');
+  String get zoomRotate => _t('缩放旋转', 'Zoom & Rotate', '縮放旋轉');
   String get fitScreen => _t('适应屏幕', 'Fit Screen', '適應屏幕');
   String get errorRange => _t(
     '须为大于1且小于65535的整数',

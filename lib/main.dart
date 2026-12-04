@@ -14,6 +14,7 @@ import 'package:steam_flow/providers/slide_provider.dart';
 import 'package:steam_flow/providers/settings_provider.dart';
 import 'package:steam_flow/services/desktop_tray_service.dart';
 import 'package:steam_flow/services/playback_progress_service.dart';
+import 'package:steam_flow/services/playback_history_service.dart';
 import 'package:steam_flow/services/remote_copy_service.dart';
 import 'package:steam_flow/services/single_instance_service.dart';
 import 'package:steam_flow/services/track_pref_service.dart';
@@ -49,6 +50,9 @@ Future<void> main(List<String> args) async {
 
   // 读取已保存的视频进度（「接续播放」使用），播放页查询时走内存
   await PlaybackProgressService.instance.load();
+
+  // 读取最近 10 条播放历史，播放页菜单查询时走内存
+  await PlaybackHistoryService.instance.load();
 
   // 读取每个视频的音轨 / 字幕偏好
   await TrackPrefService.instance.load();

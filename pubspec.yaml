@@ -1,7 +1,7 @@
 name: steam_flow
 description: "A cross-platform video player and slideshow application."
 publish_to: 'none'
-version: 1.6.0+15
+version: 1.6.1+16
 
 environment:
   sdk: ^3.12.2
@@ -62,6 +62,9 @@ flutter_launcher_icons:
   ios: true
   windows:
     generate: true
+    # 默认只生成 48x48，资源管理器「超大图标」下会显示成小图；
+    # 这里按 Windows 允许的最大尺寸生成
+    icon_size: 256
   image_path: "assets/icon/app_icon.png"
 
 flutter:

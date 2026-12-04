@@ -20,7 +20,9 @@ import 'package:steam_flow/services/media_store_service.dart';
 import 'package:steam_flow/services/playback_progress_service.dart';
 import 'package:steam_flow/services/remote_copy_service.dart';
 import 'package:steam_flow/services/subtitle_style_service.dart';
+import 'package:steam_flow/services/audio_loudnorm_service.dart';
 import 'package:steam_flow/services/track_pref_service.dart';
+import 'package:steam_flow/services/playback_history_service.dart';
 import 'package:steam_flow/utils/rotated_fit.dart';
 import 'package:steam_flow/widgets/video_context_menu.dart';
 import 'package:vector_math/vector_math_64.dart' as vector;
@@ -297,6 +299,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   int _lastControlsHideDelay = -1;
   bool _lastHideToolbar = true;
   bool _lastLoopPlay = false;
+  bool _lastUseLoudnorm = false;
 
   /// 播放器内临时锁定的屏幕方向（移动端手动切换）。
   /// null 表示不临时锁，跟随设置里的 [VideoOrientation]。
@@ -347,6 +350,12 @@ class _PlayerScreenState extends State<PlayerScreen>
         fontSize: settings.subtitleFontSize,
       ),
     );
+    unawaited(
+      AudioLoudnormService.instance.applyToPlayer(
+        _player,
+        settings.useLoudnorm,
+      ),
+    );
     _transitionController = AnimationController(
       vsync: this,
       duration: _transitionDuration,
@@ -369,6 +378,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     _lastControlsHideDelay = settings.controlsHideDelay;
     _lastHideToolbar = settings.hideToolbar;
     _lastLoopPlay = settings.loopPlay;
+    _lastUseLoudnorm = settings.useLoudnorm;
 
     // 注册全局键盘监听器，不依赖 FocusNode
     HardwareKeyboard.instance.addHandler(_hardwareKeyHandler);
@@ -636,6 +646,11 @@ class _PlayerScreenState extends State<PlayerScreen>
     // 换片前先把上一个视频的进度落盘，再重置页面状态
     _persistCurrentProgress(flushNow: true);
 
+    // 记录最近播放（开启记录时，同键去重、同键插到最前）
+    if (settings.recordPlaybackHistory) {
+      PlaybackHistoryService.instance.record(video.key, video.name);
+    }
+
     _openPath = video.key;
     _pendingResumeSeek = null;
 
@@ -675,6 +690,14 @@ class _PlayerScreenState extends State<PlayerScreen>
     _transitionController.forward(from: 0);
 
     _applyScreenOrientation(settings);
+  }
+
+  /// 选择一条播放历史记录：跳转到对应视频。
+  void _playHistoryItem(String key) {
+    final slideProvider = Provider.of<SlideProvider>(context, listen: false);
+    final idx = slideProvider.videos.indexWhere((v) => v.key == key);
+    if (idx < 0) return;
+    slideProvider.goToVideo(idx);
   }
 
   /// 打开视频，打开前先按来源应用缓冲参数。
@@ -809,6 +832,9 @@ class _PlayerScreenState extends State<PlayerScreen>
     // 释放屏幕常亮，恢复系统正常熄屏行为
     WakelockPlus.disable();
 
+    // 退出播放页时落盘播放历史（含排队中的写入）
+    PlaybackHistoryService.instance.flush();
+
     // 还原进入播放前的全屏状态，但不调用 setState
     _restoreFullscreenBeforePlayback();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
@@ -827,13 +853,15 @@ class _PlayerScreenState extends State<PlayerScreen>
         settings.controlsHideDelay != _lastControlsHideDelay ||
         settings.hideToolbar != _lastHideToolbar;
     final loopChanged = settings.loopPlay != _lastLoopPlay;
+    final loudnormChanged = settings.useLoudnorm != _lastUseLoudnorm;
 
     _lastOrientation = settings.videoOrientation;
     _lastControlsHideDelay = settings.controlsHideDelay;
     _lastHideToolbar = settings.hideToolbar;
     _lastLoopPlay = settings.loopPlay;
+    _lastUseLoudnorm = settings.useLoudnorm;
 
-    if (!orientationChanged && !controlsChanged && !loopChanged) {
+    if (!orientationChanged && !controlsChanged && !loopChanged && !loudnormChanged) {
       return;
     }
 
@@ -859,6 +887,14 @@ class _PlayerScreenState extends State<PlayerScreen>
       }
       if (loopChanged) {
         _applyPlaylistMode();
+      }
+      if (loudnormChanged) {
+        unawaited(
+          AudioLoudnormService.instance.applyToPlayer(
+            _player,
+            settings.useLoudnorm,
+          ),
+        );
       }
     });
   }
@@ -2096,6 +2132,9 @@ class _PlayerScreenState extends State<PlayerScreen>
       _contextMenuOpen = false;
       _contextMenuEntry = null;
       entry?.remove();
+      // 菜单关闭后才开始计算无操作时间，到达隐藏延迟后再隐藏播放界面
+      _hideControlsDelayed();
+      _hideInfoDelayed();
     }
 
     entry = OverlayEntry(
@@ -2137,9 +2176,24 @@ class _PlayerScreenState extends State<PlayerScreen>
         },
         onAudioTrackSelected: (t) => unawaited(_player.setAudioTrack(t)),
         onSubtitleTrackSelected: (t) => unawaited(_player.setSubtitleTrack(t)),
+        history: PlaybackHistoryService.instance.records,
+        historyEnabled: Provider.of<SettingsProvider>(
+          context,
+          listen: false,
+        ).recordPlaybackHistory,
+        onHistoryItemSelected: _playHistoryItem,
         onClose: close,
       ),
     );
+    // 菜单展开即证明用户正在操作：不要在菜单关闭前自动隐藏播放界面
+    _hideControlsTimer?.cancel();
+    _hideInfoTimer?.cancel();
+    if (!_showControls || !_showInfo) {
+      setState(() {
+        _showControls = true;
+        _showInfo = true;
+      });
+    }
     _contextMenuOpen = true;
     _contextMenuEntry = entry;
     overlay.insert(entry);
@@ -2151,6 +2205,9 @@ class _PlayerScreenState extends State<PlayerScreen>
     _contextMenuOpen = false;
     _contextMenuEntry!.remove();
     _contextMenuEntry = null;
+    // 菜单关闭后开始计算无操作时间，到达隐藏延迟后再隐藏播放界面
+    _hideControlsDelayed();
+    _hideInfoDelayed();
     return true;
   }
 
@@ -2188,6 +2245,9 @@ class _PlayerScreenState extends State<PlayerScreen>
       _contextMenuOpen = false;
       _contextMenuEntry = null;
       entry?.remove();
+      // 菜单关闭后才开始计算无操作时间，到达隐藏延迟后再隐藏播放界面
+      _hideControlsDelayed();
+      _hideInfoDelayed();
     }
 
     entry = OverlayEntry(
@@ -2229,9 +2289,24 @@ class _PlayerScreenState extends State<PlayerScreen>
         },
         onAudioTrackSelected: (t) => unawaited(_player.setAudioTrack(t)),
         onSubtitleTrackSelected: (t) => unawaited(_player.setSubtitleTrack(t)),
+        history: PlaybackHistoryService.instance.records,
+        historyEnabled: Provider.of<SettingsProvider>(
+          context,
+          listen: false,
+        ).recordPlaybackHistory,
+        onHistoryItemSelected: _playHistoryItem,
         onClose: close,
       ),
     );
+    // 菜单展开即证明用户正在操作：不要在菜单关闭前自动隐藏播放界面
+    _hideControlsTimer?.cancel();
+    _hideInfoTimer?.cancel();
+    if (!_showControls || !_showInfo) {
+      setState(() {
+        _showControls = true;
+        _showInfo = true;
+      });
+    }
     _contextMenuOpen = true;
     _contextMenuEntry = entry;
     overlay.insert(entry);
@@ -2431,6 +2506,35 @@ class _PlayerScreenState extends State<PlayerScreen>
   bool get _compactToolbar =>
       (Platform.isAndroid || Platform.isIOS) &&
       MediaQuery.of(context).orientation == Orientation.landscape;
+
+  /// 横屏时是否显示工具栏的字幕/倍速按钮（电脑端与手机端均适用）。
+  bool get _isLandscape =>
+      MediaQuery.of(context).orientation == Orientation.landscape;
+
+  /// 去掉「自动」的可选字幕轨道（保留「关闭」）。
+  List<SubtitleTrack> get _realSubtitleTracks =>
+      (_tracks?.subtitle ?? const <SubtitleTrack>[])
+          .where((t) => t.id != 'auto')
+          .toList();
+
+  /// 是否存在真实内嵌字幕（用于字幕按钮是否可用）。
+  bool get _hasRealSubtitles =>
+      _realSubtitleTracks.any((t) => t.id != 'no');
+
+  /// 当前生效的字幕 id：`auto` 回退到第一条真实字幕，`no` 即「关闭」。
+  String? get _selectedSubtitleId {
+    final id = _currentTrack?.subtitle.id;
+    if (id == null) return null;
+    if (id == 'no') return 'no';
+    if (id != 'auto') return id;
+    final real = _realSubtitleTracks.where((t) => t.id != 'no');
+    return real.isEmpty ? null : real.first.id;
+  }
+
+  String _subtitleTrackLabel(SubtitleTrack t) {
+    if (t.id == 'no') return AppLocalizations.of(context).subtitleOff;
+    return t.title ?? t.language ?? t.codec ?? t.id;
+  }
 
   /// 移动端手动切换横竖屏（临时覆盖设置里的方向偏好）。
   ///
@@ -3080,6 +3184,69 @@ class _PlayerScreenState extends State<PlayerScreen>
                                             ? MainAxisAlignment.spaceEvenly
                                             : MainAxisAlignment.center,
                                         children: [
+                                          // 横屏时：倍速与字幕（倍速在最左侧），
+                                          // 桌面端按原有 16dp 间距，手机端由 spaceEvenly 均匀排布
+                                          if (_isLandscape)
+                                            PopupMenuButton<double>(
+                                              tooltip: AppLocalizations.of(
+                                                context,
+                                              ).playbackSpeed,
+                                              icon: SizedBox(
+                                                width: 36,
+                                                height: 36,
+                                                child: Center(
+                                                  child: Text(
+                                                    _rateLabel(_playbackRate),
+                                                    style: TextStyle(
+                                                      fontSize: _compactToolbar
+                                                          ? 11
+                                                          : 13,
+                                                      color: Colors.white,
+                                                      fontWeight:
+                                                          FontWeight.w600,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                              constraints: const BoxConstraints(
+                                                minWidth: 36,
+                                                minHeight: 36,
+                                              ),
+                                              padding: EdgeInsets.zero,
+                                              itemBuilder: (context) => [
+                                                for (final r in _playbackRates)
+                                                  PopupMenuItem<double>(
+                                                    value: r,
+                                                    enabled:
+                                                        r != _playbackRate,
+                                                    onTap: () =>
+                                                        _setPlaybackRate(r),
+                                                    child: Row(
+                                                      mainAxisSize:
+                                                          MainAxisSize.min,
+                                                      children: [
+                                                        SizedBox(
+                                                          width: 18,
+                                                          child: _playbackRate == r
+                                                              ? const Icon(
+                                                                  Icons.check,
+                                                                  size: 16,
+                                                                  color: Color(
+                                                                    0xFFe94560,
+                                                                  ),
+                                                                )
+                                                              : null,
+                                                        ),
+                                                        Text(_rateLabel(r)),
+                                                      ],
+                                                    ),
+                                                  ),
+                                              ],
+                                    ),
+                                          if (!Platform.isAndroid &&
+                                              !Platform.isIOS &&
+                                              _isLandscape)
+                                            const SizedBox(width: 16),
                                           // 单一循环：只循环当前视频，播完不跳下一个。
                                           // 与设置页的「循环播放」（整批播完后的行为）互不影响。
                                           // 图标比相邻的主按钮小一档。
@@ -3297,6 +3464,66 @@ class _PlayerScreenState extends State<PlayerScreen>
                                               ];
                                             },
                                           ),
+                                          // 横屏时：字幕按钮（最右侧）
+                                          if (_isLandscape &&
+                                              !Platform.isAndroid &&
+                                              !Platform.isIOS)
+                                            const SizedBox(width: 16),
+                                          if (_isLandscape)
+                                            PopupMenuButton<String>(
+                                              tooltip: _hasRealSubtitles
+                                                  ? AppLocalizations.of(
+                                                      context,
+                                                    ).subtitleTrack
+                                                  : AppLocalizations.of(
+                                                      context,
+                                                    ).noSubtitle,
+                                              icon: Icon(
+                                                Icons.subtitles,
+                                                size: 22,
+                                                color: _hasRealSubtitles
+                                                    ? Colors.white
+                                                    : Colors.grey,
+                                              ),
+                                              enabled: _hasRealSubtitles,
+                                              constraints: const BoxConstraints(
+                                                minWidth: 36,
+                                                minHeight: 36,
+                                              ),
+                                              padding: EdgeInsets.zero,
+                                              itemBuilder: (context) => [
+                                                for (final t in _realSubtitleTracks)
+                                                  PopupMenuItem<String>(
+                                                    value: t.id,
+                                                    enabled:
+                                                        t.id != _selectedSubtitleId,
+                                                    onTap: () => unawaited(
+                                                      _player.setSubtitleTrack(t),
+                                                    ),
+                                                    child: Row(
+                                                      mainAxisSize:
+                                                          MainAxisSize.min,
+                                                      children: [
+                                                        SizedBox(
+                                                          width: 18,
+                                                          child: _selectedSubtitleId == t.id
+                                                              ? const Icon(
+                                                                  Icons.check,
+                                                                  size: 16,
+                                                                  color: Color(
+                                                                    0xFFe94560,
+                                                                  ),
+                                                                )
+                                                              : null,
+                                                        ),
+                                                        Text(
+                                                          _subtitleTrackLabel(t),
+                                                        ),
+                                                      ],
+                                                    ),
+                                                  ),
+                                              ],
+                                            ),
                                         ],
                                       ),
                                     ],

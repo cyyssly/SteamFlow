@@ -66,4 +66,26 @@ void main() {
     expect(PlayOrder.sequential.index, 0);
     expect(PlayOrder.reverseSequential.index, 5);
   });
+
+  test('统一音量开关可持久化，默认关闭', () async {
+    SharedPreferences.setMockInitialValues({});
+    final first = SettingsProvider();
+    await first.loadSettings();
+    expect(first.useLoudnorm, isFalse);
+
+    first.setUseLoudnorm(true);
+    // 等待异步落盘完成
+    await Future<void>.delayed(Duration.zero);
+
+    final second = SettingsProvider();
+    await second.loadSettings();
+    expect(second.useLoudnorm, isTrue);
+
+    second.setUseLoudnorm(false);
+    await Future<void>.delayed(Duration.zero);
+
+    final third = SettingsProvider();
+    await third.loadSettings();
+    expect(third.useLoudnorm, isFalse);
+  });
 }
