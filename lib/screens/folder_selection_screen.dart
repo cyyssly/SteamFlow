@@ -1210,6 +1210,7 @@ class _FolderSelectionScreenState extends State<FolderSelectionScreen>
             ),
             thumbnailPath: null,
             albumPath: primaryPath,
+            excludedPaths: settings.excludedPaths,
           ),
         ),
       ),
@@ -2112,6 +2113,7 @@ class _FolderSelectionScreenState extends State<FolderSelectionScreen>
     required String? thumbnailPath,
     required String albumPath,
   }) {
+    final settings = Provider.of<SettingsProvider>(context, listen: false);
     return ClipRRect(
       borderRadius: BorderRadius.circular(6),
       child: SizedBox(
@@ -2121,6 +2123,7 @@ class _FolderSelectionScreenState extends State<FolderSelectionScreen>
           key: ValueKey('album-thumb-$albumPath-$thumbnailPath'),
           thumbnailPath: thumbnailPath,
           albumPath: albumPath,
+          excludedPaths: settings.excludedPaths,
         ),
       ),
     );
@@ -2132,10 +2135,14 @@ class _ThumbnailVideo extends StatefulWidget {
   final String? thumbnailPath;
   final String albumPath;
 
+  /// 回退到「目录首个视频」取帧时需要跳过的已排除路径
+  final List<String> excludedPaths;
+
   const _ThumbnailVideo({
     super.key,
     required this.thumbnailPath,
     required this.albumPath,
+    this.excludedPaths = const [],
   });
 
   @override
@@ -2163,7 +2170,11 @@ class _ThumbnailVideoState extends State<_ThumbnailVideo> {
     // 否则 ListView 按位置复用 State 时，会残留上一个条目的缩略图，
     // 导致所有文件夹都显示成同一个被排除的视频首帧。
     if (oldWidget.thumbnailPath != widget.thumbnailPath ||
-        oldWidget.albumPath != widget.albumPath) {
+        oldWidget.albumPath != widget.albumPath ||
+        oldWidget.excludedPaths.length != widget.excludedPaths.length ||
+        !widget.excludedPaths.every(
+          (p) => oldWidget.excludedPaths.contains(p),
+        )) {
       _loadThumbnail();
     }
   }
@@ -2189,7 +2200,13 @@ class _ThumbnailVideoState extends State<_ThumbnailVideo> {
       }
       // 相册返回的缩略图路径可能是 content:// URI，取帧失败时
       // 回退到该目录下的第一个视频
-      thumbnail ??= await _firstVideoThumbnail(widget.albumPath);
+      thumbnail ??= await _firstVideoThumbnail(
+        widget.albumPath,
+        {
+          for (final path in widget.excludedPaths)
+            Platform.isWindows ? path.toLowerCase() : path,
+        },
+      );
     } catch (_) {}
 
     // 如果在加载期间已发起了新的请求（widget 被复用指向其他文件夹），
@@ -2202,16 +2219,23 @@ class _ThumbnailVideoState extends State<_ThumbnailVideo> {
     });
   }
 
-  /// 取目录中第一个视频的首帧作为缩略图回退方案。
+  /// 取目录中第一个「未被排除」视频的首帧作为缩略图回退方案。
   ///
   /// Android 上不能直接用 dart:io 枚举 scoped storage 路径——
   /// 那些路径对应用不可见，既读不到内容还要白白付出一次目录遍历，
   /// 因此改走 MediaStore 拿到真实路径后再交由原生取帧。
-  static Future<VideoThumbnail?> _firstVideoThumbnail(String folderPath) async {
+  static Future<VideoThumbnail?> _firstVideoThumbnail(
+    String folderPath,
+    Set<String> excluded,
+  ) async {
+    bool isExcluded(String path) =>
+        excluded.contains(Platform.isWindows ? path.toLowerCase() : path);
+
     if (Platform.isAndroid) {
       final videos = await MediaStoreService.getFolderVideos(folderPath);
       for (final item in videos) {
         if (!isSupportedVideoPath(item.path)) continue;
+        if (isExcluded(item.path)) continue;
         final thumbnail = await VideoThumbnailService.thumbnailFor(item.path);
         if (thumbnail != null) return thumbnail;
       }
@@ -2223,6 +2247,7 @@ class _ThumbnailVideoState extends State<_ThumbnailVideo> {
       await for (final entity in dir.list(recursive: false)) {
         if (entity is File) {
           if (!isSupportedVideoPath(entity.path)) continue;
+          if (isExcluded(entity.path)) continue;
           final thumbnail = await VideoThumbnailService.thumbnailFor(
             entity.path,
           );

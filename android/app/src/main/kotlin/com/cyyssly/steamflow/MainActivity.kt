@@ -31,6 +31,9 @@ class MainActivity : FlutterActivity() {
     /// 缩略图最长边（与 Dart 侧 video_thumbnail_win.dart 的 _maxSize 保持一致）
     private val THUMBNAIL_MAX_SIZE = 512
 
+    /// 帧内容评分的达标线（见 [scoreFrame]）：低于它视为黑屏/无内容画面
+    private val FRAME_SCORE_PASS = 0.55
+
     private var pendingResult: MethodChannel.Result? = null
     private var pendingTrashResult: MethodChannel.Result? = null
 
@@ -507,8 +510,12 @@ class MainActivity : FlutterActivity() {
         ActivityCompat.requestPermissions(this, permissions, 100)
     }
 
-    /// 取视频首帧缩略图（等比缩放到最长边不超过 [THUMBNAIL_MAX_SIZE]，
+    /// 取视频缩略图（等比缩放到最长边不超过 [THUMBNAIL_MAX_SIZE]，
     /// 不裁剪、不留黑边，因此返回的宽高比就是视频本身的宽高比）。
+    ///
+    /// 默认取首帧；首帧内容不足（黑屏/深色/纯色）时按固定秒数
+    /// 从近到远采样（全不达标再按时长比例采样），取到第一张有内容的
+    /// 画面为止，让缩略图尽量贴近视频开头。
     ///
     /// MediaMetadataRetriever 的解码是同步阻塞的，必须放到后台线程，
     /// 否则会卡住平台主线程，进而卡住整个 Flutter UI。
@@ -529,16 +536,65 @@ class MainActivity : FlutterActivity() {
         }.start()
     }
 
-    /// 解码首帧并编码为 PNG；失败返回 null。
+    /// 解码缩略图帧并编码为 PNG；失败返回 null。
+    ///
+    /// 首帧内容不足（见 [scoreFrame]）时，按 0.5s / 1s / 2s / 4s / 8s
+    /// 从近到远采样，第一张评分达标的帧即选用（尽量贴近视频开头）；
+    /// 全部不达标时再按时长比例（10% / 25% / 50% / 75%）采样一轮，
+    /// 仍不达标则取所有候选里评分最高的一张。
+    ///
+    /// 采样一律用 [MediaMetadataRetriever.OPTION_CLOSEST]：它解码到
+    /// 精确时刻的画面。若用 OPTION_CLOSEST_SYNC 只会返回 timeMs 之前的
+    /// 关键帧，关键帧间隔大的视频会反复拿到同一张黑首帧。
     private fun generateVideoThumbnail(path: String): Map<String, Any?>? {
         val retriever = MediaMetadataRetriever()
         try {
             setDataSourceFor(retriever, path)
-            val frame = retriever.getFrameAtTime(
-                0,
-                MediaMetadataRetriever.OPTION_CLOSEST_SYNC
-            ) ?: return null
+            val durationMs = retriever.extractMetadata(
+                MediaMetadataRetriever.METADATA_KEY_DURATION
+            )?.toLongOrNull() ?: 0L
 
+            var bestFrame = retriever.getFrameAtTime(0) ?: return null
+            var bestScore = scoreFrame(bestFrame)
+
+            if (bestScore < FRAME_SCORE_PASS) {
+                // 候选时间线：先按固定秒数从近到远，超出时长的跳过；
+                // 时长未知（0）时全部尝试，取不到帧会自然跳过。
+                val candidates = mutableListOf<Long>()
+                for (offset in longArrayOf(500, 1000, 2000, 4000, 8000)) {
+                    if (durationMs <= 0 || offset < durationMs) {
+                        candidates.add(offset)
+                    }
+                }
+                // 兜底候选：按时长比例采样（时长未知时跳过）。
+                // 固定秒数全部不达标时继续尝试，开头黑屏很长的视频
+                // 也能找到后面的有内容画面。
+                if (durationMs > 0) {
+                    for (ratio in doubleArrayOf(0.1, 0.25, 0.5, 0.75)) {
+                        val t = (durationMs * ratio).toLong()
+                        if (t > 0 && t !in candidates) candidates.add(t)
+                    }
+                }
+                for (timeMs in candidates) {
+                    val candidate = retriever.getFrameAtTime(timeMs) ?: continue
+                    val score = scoreFrame(candidate)
+                    if (score >= FRAME_SCORE_PASS) {
+                        // 达标即停，保留最贴近开头的一张
+                        bestFrame.recycle()
+                        bestFrame = candidate
+                        break
+                    }
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestFrame.recycle()
+                        bestFrame = candidate
+                    } else {
+                        candidate.recycle()
+                    }
+                }
+            }
+
+            val frame = bestFrame
             val (width, height) = scaledThumbnailSize(frame.width, frame.height)
             val scaled = if (width == frame.width && height == frame.height) {
                 frame
@@ -575,6 +631,69 @@ class MainActivity : FlutterActivity() {
             val uri = queryUrisByPaths(listOf(path)).firstOrNull()
             if (uri == null) throw e
             retriever.setDataSource(this, uri)
+        }
+    }
+
+    /// 内容评分：把帧缩小到 32x32 取样，综合三项指标（0~1，越大越有内容）：
+    ///
+    /// - 亮度区间分：平均亮度（Rec.601 加权）在 [24, 232] 内满分，
+    ///   过暗/过亮按偏离程度扣分——纯黑帧和过曝白帧都得低分；
+    /// - 对比度分：亮度标准差越大画面层次越丰富，纯色画面接近 0；
+    /// - 细节分：相邻像素灰度梯度的平均值，衡量画面是否有纹理细节，
+    ///   能识别「深色但并非全黑」的帧（如夜景、暗色转场）。
+    ///
+    /// 只有首帧评分不达标时才会触发额外取帧，正常视频不受影响；
+    /// 评分在小图上计算，单次成本可忽略。
+    private fun scoreFrame(bitmap: Bitmap): Double {
+        val sample = if (bitmap.width <= 32 && bitmap.height <= 32) {
+            bitmap
+        } else {
+            Bitmap.createScaledBitmap(bitmap, 32, 32, true)
+        }
+        try {
+            val w = sample.width
+            val h = sample.height
+            val pixels = IntArray(w * h)
+            sample.getPixels(pixels, 0, w, 0, 0, w, h)
+            val luma = DoubleArray(pixels.size) { i ->
+                val p = pixels[i]
+                0.299 * ((p shr 16) and 0xFF) +
+                    0.587 * ((p shr 8) and 0xFF) +
+                    0.114 * (p and 0xFF)
+            }
+            val mean = luma.average()
+            // 亮度过暗（mean < 24）或过亮（mean > 232）时按偏离程度线性扣分
+            val brightnessScore = when {
+                mean < 24.0 -> mean / 24.0
+                mean > 232.0 -> (255.0 - mean) / (255.0 - 232.0)
+                else -> 1.0
+            }
+            var varianceSum = 0.0
+            var gradientSum = 0.0
+            var gradientCount = 0
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    val i = y * w + x
+                    val d = luma[i] - mean
+                    varianceSum += d * d
+                    if (x + 1 < w) {
+                        gradientSum += kotlin.math.abs(luma[i] - luma[i + 1])
+                        gradientCount++
+                    }
+                    if (y + 1 < h) {
+                        gradientSum += kotlin.math.abs(luma[i] - luma[i + w])
+                        gradientCount++
+                    }
+                }
+            }
+            // 标准差 16 级灰度即满分
+            val contrastScore = minOf(1.0, kotlin.math.sqrt(varianceSum / luma.size) / 16.0)
+            // 相邻像素平均梯度 2 级灰度即满分
+            val avgGradient = if (gradientCount > 0) gradientSum / gradientCount else 0.0
+            val detailScore = minOf(1.0, avgGradient / 2.0)
+            return brightnessScore * 0.2 + contrastScore * 0.4 + detailScore * 0.4
+        } finally {
+            if (sample !== bitmap) sample.recycle()
         }
     }
 

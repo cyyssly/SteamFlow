@@ -104,6 +104,17 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 当前播放速度（倍速）。手机端工具栏与桌面右键菜单均可切换。
   double _playbackRate = 1.0;
 
+  /// 手机端长按 2 倍速的计时器与生效标志。
+  ///
+  /// 按下后启动计时器，静止按住达到阈值才升速；一旦发生位移/捏合/多指，
+  /// 计时器立即取消，长按与现有拖动/滑动/缩放天然互斥。松手时恢复
+  /// [_playbackRate]（用户工具栏选择的档位），临时 2x 不写入该字段。
+  Timer? _holdRateTimer;
+  bool _holdRateActive = false;
+
+  /// 长按升速的触发阈值（毫秒）。
+  static const int _holdRateDelayMs = 500;
+
   /// 右键菜单当前是否打开，以及对应的 OverlayEntry（供 ESC/外部点击关闭）。
   bool _contextMenuOpen = false;
   OverlayEntry? _contextMenuEntry;
@@ -710,6 +721,11 @@ class _PlayerScreenState extends State<PlayerScreen>
       return;
     }
     if (!mounted || _openPath != video.key) return;
+    // 「开始播放」等入口先 setVideos 再 startPlay：打开视频时捕获的播放意图
+    // 还是 false，而 startPlay 触发的 _syncPlayState 又发生在 open() 完成之前，
+    // play() 会被丢弃。open 完成后按当前意图再对齐一次，避免停在暂停态
+    // （表现为需要点两次播放按钮才能开始播放）。
+    _syncPlayState();
     // 换片后保持当前倍速（个别播放内核会在打开新文件时重置速度）
     if (_playbackRate != 1.0) {
       unawaited(_player.setRate(_playbackRate).catchError((_) {}));
@@ -738,7 +754,9 @@ class _PlayerScreenState extends State<PlayerScreen>
             // 高码率视频写磁盘缓存会和网络读取抢 I/O，改为纯内存缓存
             'cache-on-disk': 'no',
             'cache': 'yes',
-            'cache-secs': '20',
+            // 60 秒：高码率流带宽欠账几十秒就能耗光 20 秒缓存，
+            // 加大时间目标以吸收局域网抖动；起播不等缓存（见下）
+            'cache-secs': '60',
             'cache-pause': 'yes',
             // 起播不等待缓存填满，避免开头长时间黑屏
             'cache-pause-initial': 'no',
@@ -747,6 +765,11 @@ class _PlayerScreenState extends State<PlayerScreen>
             'demuxer-max-bytes': android ? '96MiB' : '160MiB',
             'demuxer-max-back-bytes': android ? '32MiB' : '64MiB',
             'demuxer-readahead-secs': '15',
+            // 显式启用硬解：高码率 HEVC/4K 落到软解时解码追不上编码，
+            // 表现为持续丢帧、音画失步。仅对已知支持硬解的平台设置，
+            // 其他平台保持内核默认（自行探测/回退）
+            if (android) 'hwdec': 'mediacodec',
+            if (Platform.isWindows) 'hwdec': 'd3d11va',
             // 音频输出留出余量，网络抖动时不至于欠载后与画面错位。
             // 手机端走 OpenSL ES，输出延迟上报不准，音频缓冲越大偏差越明显，
             // 表现为一开播就固定偏一截，因此只保持默认量级。
@@ -812,6 +835,12 @@ class _PlayerScreenState extends State<PlayerScreen>
 
     _hideControlsTimer?.cancel();
     _hideInfoTimer?.cancel();
+    // 退出播放页时若长按倍速仍生效，恢复原速并取消计时器
+    _holdRateTimer?.cancel();
+    if (_holdRateActive) {
+      _holdRateActive = false;
+      unawaited(_player.setRate(_playbackRate).catchError((_) {}));
+    }
     _viewTransform.dispose();
 
     _transitionController.dispose();
@@ -1281,6 +1310,8 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (_pointerCount > 0) _pointerCount--;
     if (_pointerCount > 0) return;
     _pointerCount = 0;
+    // 系统取消指针（来电等）同样恢复原速
+    _holdRateTimer?.cancel();
     _onAllPointersReleased();
   }
 
@@ -1307,6 +1338,14 @@ class _PlayerScreenState extends State<PlayerScreen>
     // 取出本轮按下的落点后立即清空，避免影响下一次交互
     final downPosition = _pointerDownPosition;
     _pointerDownPosition = null;
+    // 全部松手：取消长按计时器；若长按已生效则恢复原速（用户档位），
+    // 并置 _gestureMoved=true，使这次按住不被判定为轻点（长按不是 tap）
+    _holdRateTimer?.cancel();
+    if (_holdRateActive) {
+      _holdRateActive = false;
+      unawaited(_player.setRate(_playbackRate).catchError((_) {}));
+      _gestureMoved = true;
+    }
     // 仅“单指轻点”才切换工具栏：
     // 双指捏合、有位移的拖动（含放大后的平移/松手切换）都不会走到这里切换工具栏。
     // 右键用于呼出小菜单，同样不能当成“轻点画面”。
@@ -1631,6 +1670,12 @@ class _PlayerScreenState extends State<PlayerScreen>
     );
     if (_gestureTravel > _tapMoveSlop || (details.scale - 1.0).abs() >= 0.02) {
       _gestureMoved = true;
+      // 发生位移/捏合/多指即取消长按计时器：长按与拖动/滑动/缩放互斥
+      _holdRateTimer?.cancel();
+      if (_holdRateActive) {
+        _holdRateActive = false;
+        unawaited(_player.setRate(_playbackRate).catchError((_) {}));
+      }
     }
 
     final settings = Provider.of<SettingsProvider>(context, listen: false);
@@ -1639,9 +1684,25 @@ class _PlayerScreenState extends State<PlayerScreen>
     final drag = focal - _startFocal;
 
     // 记录本次手势是否真的做过捏合，供松手时区分滑动与缩放
-    if ((details.scale - 1.0).abs() >= 0.02) _gesturePinched = true;
+    if ((details.scale - 1.0).abs() >= 0.02) {
+      _gesturePinched = true;
+      // 捏合即取消长按计时器（双指不参与长按）
+      _holdRateTimer?.cancel();
+      if (_holdRateActive) {
+        _holdRateActive = false;
+        unawaited(_player.setRate(_playbackRate).catchError((_) {}));
+      }
+    }
 
     // ---- 已放大 / 捏合 / 多指：保持原有的缩放 + 平移逻辑 ----
+    // 已放大时长按升速不参与（放大状态走平移/边缘切换逻辑）
+    if (_isZoomed) {
+      _holdRateTimer?.cancel();
+      if (_holdRateActive) {
+        _holdRateActive = false;
+        unawaited(_player.setRate(_playbackRate).catchError((_) {}));
+      }
+    }
     if (_gesturePinched || _isZoomed || details.pointerCount > 1) {
       // 1) 缩放：以手势焦点为锚点，使焦点下的像素在缩放前后保持不动
       final newScale = (_startScale * details.scale).clamp(
@@ -1742,7 +1803,13 @@ class _PlayerScreenState extends State<PlayerScreen>
     _publishTransform();
 
     // ---- 已放大：保留“顶到边缘继续外推 → 切换”的交互 ----
+    // 已放大时长按不参与：松手后恢复原速（若曾生效）
     if (wasZoomed) {
+      _holdRateTimer?.cancel();
+      if (_holdRateActive) {
+        _holdRateActive = false;
+        unawaited(_player.setRate(_playbackRate).catchError((_) {}));
+      }
       if (edgeOverflow.abs() >= _edgeSwitchThreshold) {
         if (edgeOverflow > 0) {
           // 顶在右侧边缘继续右推 → 上一个
@@ -1925,6 +1992,18 @@ class _PlayerScreenState extends State<PlayerScreen>
     setState(() => _playbackRate = rate);
     unawaited(_player.setRate(rate).catchError((_) {}));
     _hideControlsDelayed();
+  }
+
+  /// 长按计时器到期：若仍是单指、未放大、未捏合，则以 2 倍速播放。
+  ///
+  /// 临时 2x 不写入 [_playbackRate]，松手时由 [_onAllPointersReleased]
+  /// 恢复到用户工具栏选择的档位。位移/捏合/多指会在计时器到期前
+  /// 取消本计时器（见 onPointerDown / _handleScaleUpdate）。
+  void _startHoldRate() {
+    _holdRateTimer = null;
+    if (_isZoomed || _gesturePinched || _gestureMoved) return;
+    _holdRateActive = true;
+    unawaited(_player.setRate(2.0).catchError((_) {}));
   }
 
   /// 倍速文案：整数不带小数点，小数保留原始写法
@@ -2695,6 +2774,17 @@ class _PlayerScreenState extends State<PlayerScreen>
                       _secondaryButtonUsed = false;
                       // 记下落点，松手时据此区分“点画面”与“点工具栏按钮”
                       _pointerDownPosition = event.position;
+                      // 长按倍速：仅 touch 且落点不在工具栏内才启动计时器
+                      // （工具栏按钮有自己的 onPressed，避免冲突）
+                      _holdRateTimer?.cancel();
+                      _holdRateActive = false;
+                      if (event.kind == PointerDeviceKind.touch &&
+                          !_isPointOnToolbar(event.position)) {
+                        _holdRateTimer = Timer(
+                          Duration(milliseconds: _holdRateDelayMs),
+                          _startHoldRate,
+                        );
+                      }
                     }
                     // 右键用于呼出小菜单，标记后松手时不当作“轻点画面”
                     if (event.kind == PointerDeviceKind.mouse &&
@@ -2702,7 +2792,11 @@ class _PlayerScreenState extends State<PlayerScreen>
                       _secondaryButtonUsed = true;
                     }
                     _pointerCount++;
-                    if (_pointerCount > 1) _multiPointerUsed = true;
+                    // 第二根手指按下即取消长按计时器（捏合/多指不参与长按）
+                    if (_pointerCount > 1) {
+                      _multiPointerUsed = true;
+                      _holdRateTimer?.cancel();
+                    }
                   },
                   onPointerUp: _handlePointerUp,
                   onPointerCancel: _handlePointerCancel,

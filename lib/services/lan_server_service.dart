@@ -320,8 +320,14 @@ class LanServerService {
     // 缓存 60 秒就会过期；若每次都触发整目录扫描（手机端还要查询
     // MediaStore），服务端会短暂停止发送数据，播放器随即耗尽缓存，
     // 表现为周期性缓冲停顿。
+    //
+    // 这里不做 existsSync 校验：高码率播放时 Range 请求非常密集，
+    // 每请求一次同步 stat 会拖慢主 isolate 的事件循环。标识按结构
+    // 拼接出的路径本身就是准确的，文件不存在时由各调用方兜底
+    // （_serveVideo 的 stat 回 404、_serveThumb 的取帧失败、
+    // _serveExclude 的扫描列表匹配）。
     final direct = _directPathFor(folder, id);
-    if (direct != null && File(direct).existsSync()) return direct;
+    if (direct != null) return direct;
 
     final known = (await _idsForFolder(folder))[id];
     if (known != null) return known;
@@ -637,14 +643,14 @@ class LanServerService {
         ifRange != null &&
         ifRange != etag) {
       response.contentLength = size;
-      if (!isHead) await response.addStream(file.openRead());
+      if (!isHead) await _sendFileInChunks(response, file, 0, size);
       await response.close();
       return;
     }
 
     if (rangeHeader == null || rangeHeader.isEmpty) {
       response.contentLength = size;
-      if (!isHead) await response.addStream(file.openRead());
+      if (!isHead) await _sendFileInChunks(response, file, 0, size);
       await response.close();
       return;
     }
@@ -665,9 +671,45 @@ class LanServerService {
     );
     response.contentLength = range.end - range.start + 1;
     if (!isHead) {
-      await response.addStream(file.openRead(range.start, range.end + 1));
+      await _sendFileInChunks(response, file, range.start, range.end + 1);
     }
     await response.close();
+  }
+
+  /// 按 [chunkSize] 大块读取文件并写入响应（区间 [start, end)）。
+  ///
+  /// 不用 [File.openRead] 的默认流：它按 64KB 小块逐块写入，高码率
+  /// 视频播放时 Range 请求密集，每次小块写入都要过一遍事件循环调度，
+  /// 事件循环一忙（列表滚动、缩略图解码回调都跑在同一个 isolate 上）
+  /// 发送就会被推迟，mpv 端表现为供数断续、音画失步。大块读取
+  /// 把写 socket 次数降低一个数量级，显著缓解该问题。
+  static const int _chunkSize = 1024 * 1024;
+
+  Future<void> _sendFileInChunks(
+    HttpResponse response,
+    File file,
+    int start,
+    int end,
+  ) async {
+    final raf = await file.open(mode: FileMode.read);
+    try {
+      await raf.setPosition(start);
+      var remaining = end - start;
+      while (remaining > 0) {
+        final toRead = remaining < _chunkSize ? remaining : _chunkSize;
+        final data = await raf.read(toRead);
+        if (data.isEmpty) break;
+        response.add(data);
+        // 让出事件循环，避免长文件独占主 isolate 卡住 UI 与其他请求
+        if (remaining > _chunkSize) {
+          await Future<void>.value();
+        }
+        remaining -= data.length;
+      }
+      await response.flush();
+    } finally {
+      await raf.close();
+    }
   }
 
   /// 解析单段 `Range` 请求头，非法时返回 null（调用方回 416）。
